@@ -1248,8 +1248,221 @@ static void *hb6_fixed_alloc(uint32_t size)
     return (void *)(uintptr_t)0x08a10000u;
 }
 
+static volatile int s_calc_ui_active = 0;
+#define CALC_UI_BACKUP ((uint32_t *)(uintptr_t)0x09420000u)
+#define CALC_UI_FB     ((uint32_t *)(uintptr_t)0x0bf85280u)  /* CLCD R_BASE - actual scanout */
+#define CALC_UI_WORDS  (240u*240u)
+
+/* Simple interactive calc state (6G resident-side). */
+static int32_t  s_calc_acc = 0;
+static int32_t  s_calc_cur = 0;
+static uint8_t  s_calc_op = 0;      /* 0 none, 1 +, 2 -, 3 *, 4 / */
+static uint8_t  s_calc_entering = 1;
+static uint8_t  s_calc_touch_was_down = 0;
+
+static void hb_calc_fill(int x,int y,int w,int h,uint32_t c){
+    if(x<0){w+=x;x=0;} if(y<0){h+=y;y=0;}
+    if(x+w>240) w=240-x; if(y+h>240) h=240-y;
+    for(int yy=y;yy<y+h;yy++) for(int xx=x;xx<x+w;xx++) CALC_UI_BACKUP[yy*240+xx]=c;
+}
+
+static const unsigned char CALC_FONT[10][7]={
+{0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},
+{0x0E,0x11,0x01,0x02,0x04,0x08,0x1F},{0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E},
+{0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},{0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},
+{0x06,0x08,0x10,0x1E,0x11,0x11,0x0E},{0x1F,0x01,0x02,0x04,0x08,0x08,0x08},
+{0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},{0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C},
+};
+static const unsigned char CALC_G_P[7]={0x00,0x04,0x04,0x1F,0x04,0x04,0x00};
+static const unsigned char CALC_G_M[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
+static const unsigned char CALC_G_T[7]={0x00,0x11,0x0A,0x04,0x0A,0x11,0x00};
+static const unsigned char CALC_G_D[7]={0x01,0x02,0x04,0x08,0x10,0x00,0x00};
+static const unsigned char CALC_G_E[7]={0x00,0x00,0x1F,0x00,0x1F,0x00,0x00};
+static const unsigned char CALC_G_C[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};
+static const unsigned char CALC_G_X[7]={0x00,0x11,0x0A,0x04,0x0A,0x11,0x00}; /* use X as multiply */
+
+static const unsigned char *hb_calc_glyph(char c){
+    if(c>='0'&&c<='9') return CALC_FONT[c-'0'];
+    if(c=='+') return CALC_G_P;
+    if(c=='-') return CALC_G_M;
+    if(c=='*') return CALC_G_T;
+    if(c=='/') return CALC_G_D;
+    if(c=='=') return CALC_G_E;
+    if(c=='C') return CALC_G_C;
+    return 0;
+}
+static void hb_calc_text(int x,int y,const char *s,int sc,uint32_t col){
+    int cx=x;
+    for(;*s;s++){
+        const unsigned char *g=hb_calc_glyph(*s);
+        if(g){ for(int ry=0;ry<7;ry++) for(int rx=0;rx<5;rx++) if(g[ry]&(1<<(4-rx))) hb_calc_fill(cx+rx*sc,y+ry*sc,sc,sc,col); }
+        cx+=6*sc;
+    }
+}
+static void hb_calc_i32str(int32_t v, char *o){
+    char t[12]; int n=0, neg=0;
+    if(v<0){ neg=1; v=-v; }
+    if(!v){o[0]='0';o[1]=0;return;}
+    while(v>0 && n<11){ t[n++]='0'+(v%10); v/=10; }
+    int i=0; if(neg) o[i++]='-';
+    for(int j=n-1;j>=0;j--) o[i++]=t[j];
+    o[i]=0;
+}
+
+static void hb_calc_draw(void){
+    hb_calc_fill(0,0,240,240,0xFF202020u);
+    hb_calc_fill(8,8,224,50,0xFF000000u);
+    char buf[24]; hb_calc_i32str(s_calc_entering ? s_calc_cur : s_calc_acc, buf);
+    /* show op indicator */
+    if(s_calc_op && s_calc_entering){
+        char line[32]; int k=0;
+        char ab[16]; hb_calc_i32str(s_calc_acc, ab);
+        for(char*p=ab;*p;p++) line[k++]=*p;
+        line[k++] = (s_calc_op==1)?'+':(s_calc_op==2)?'-':(s_calc_op==3)?'*':'/';
+        line[k]=0;
+        hb_calc_text(12,12,line,2,0xFFAAAAAAu);
+        hb_calc_text(16,30,buf,3,0xFF00FF00u);
+    } else {
+        hb_calc_text(16,18,buf,3,0xFF00FF00u);
+    }
+    const char *keys="789+456-123*C0=/";
+    for(int i=0;i<16;i++){
+        int col=i&3,row=i>>2; int bx=8+col*57, by=66+row*42;
+        hb_calc_fill(bx,by,52,37,0xFF505050u);
+        char tmp[2]={keys[i],0};
+        hb_calc_text(bx+18,by+10,tmp,2,0xFFFFFFFFu);
+    }
+}
+
+static void hb_calc_ui_blit(void){
+    if(!s_calc_ui_active) return;
+    volatile uint32_t *dst=CALC_UI_FB, *src=CALC_UI_BACKUP;
+    for(uint32_t i=0;i<CALC_UI_WORDS;i++) dst[i]=src[i];
+}
+
+static void hb_calc_apply_op(void){
+    int32_t a=s_calc_acc, b=s_calc_cur, r=b;
+    if(s_calc_op==1) r=a+b;
+    else if(s_calc_op==2) r=a-b;
+    else if(s_calc_op==3) r=a*b;
+    else if(s_calc_op==4) r=(b!=0)?(a/b):0;
+    s_calc_acc=r; s_calc_cur=r;
+}
+
+static void hb_calc_press(char k){
+    if(k>='0'&&k<='9'){
+        int d=k-'0';
+        if(s_calc_entering){ s_calc_cur = s_calc_cur*10 + d; }
+        else { s_calc_cur = d; s_calc_entering = 1; }
+    } else if(k=='C'){
+        s_calc_acc=0; s_calc_cur=0; s_calc_op=0; s_calc_entering=1;
+    } else if(k=='='){
+        if(s_calc_op){ hb_calc_apply_op(); s_calc_op=0; s_calc_entering=0; }
+    } else {
+        uint8_t op = (k=='+')?1:(k=='-')?2:(k=='*')?3:(k=='/')?4:0;
+        if(!op) return;
+        if(s_calc_op && s_calc_entering){ hb_calc_apply_op(); }
+        else if(s_calc_entering || s_calc_op==0){ s_calc_acc=s_calc_cur; }
+        s_calc_op=op; s_calc_entering=0; s_calc_cur=0;
+    }
+    hb_calc_draw();
+    hb_calc_ui_blit();
+}
+
+static int hb_calc_touch_read(int *x, int *y, int *down){
+    /* Read touch list head at 0x089a5298 (6G). */
+    volatile uint32_t *head = (volatile uint32_t *)(uintptr_t)0x089a5298u;
+    if(head[5] == 0){ *down=0; return 0; }
+    uint32_t end_node = head[4];
+    if(end_node < 0x08000000u || end_node >= 0x10000000u){ *down=0; return 0; }
+    uint32_t first = *(volatile uint32_t *)(uintptr_t)end_node;
+    if(first < 0x08000000u || first >= 0x10000000u){ *down=0; return 0; }
+    volatile int32_t *v = (volatile int32_t *)(uintptr_t)(first + 8);
+    uint8_t st = *((volatile uint8_t *)(uintptr_t)(first + 8) + 4);
+    *x = (int)(int16_t)v[2];
+    *y = (int)(int16_t)v[3];
+    *down = (st != 1) ? 1 : 0;
+    return 1;
+}
+
+static void hb_calc_handle_touch(void){
+    if(!s_calc_ui_active) return;
+    int x=0,y=0,down=0;
+    if(!hb_calc_touch_read(&x,&y,&down)) { s_calc_touch_was_down=0; return; }
+    if(down){ s_calc_touch_was_down=1; return; }
+    if(!s_calc_touch_was_down) return;
+    s_calc_touch_was_down=0;
+    /* Map tap to button */
+    if(y < 66 || y >= 66+4*42) return;
+    if(x < 8) return;
+    int col = (x - 8) / 57;
+    int row = (y - 66) / 42;
+    if(col<0||col>3||row<0||row>3) return;
+    const char *keys="789+456-123*C0=/";
+    char k = keys[row*4+col];
+    hb_calc_press(k);
+}
+
+static const unsigned char EMBED_CALC[] = {
+  0x48,0x52,0x4c,0x31,0x00,0x00,0x00,0x00,0x63,0x02,0x00,0x00,
+  0x64,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x00,0x00,0x00,
+  0xf0,0xb5,0x00,0x28,0x13,0xda,0x12,0x18,0x00,0x20,0x00,0x29,
+  0x11,0xdb,0xcb,0x18,0xf0,0x2b,0x00,0xdd,0xf0,0x23,0xf0,0x24,
+  0xa4,0x00,0xa4,0x46,0x12,0x18,0x99,0x42,0x18,0xda,0x64,0x46,
+  0x4c,0x43,0x0c,0x4d,0x06,0x00,0x64,0x19,0x0e,0xe0,0x00,0x29,
+  0x01,0xda,0x5b,0x18,0x00,0x21,0x84,0x18,0xf0,0x2c,0xe8,0xdd,
+  0xf0,0x22,0x12,0x1a,0xe5,0xe7,0x05,0x9d,0xb7,0x00,0xe7,0x19,
+  0x01,0x36,0x3d,0x60,0xb2,0x42,0xf8,0xdc,0x01,0x31,0xe4,0xe7,
+  0xf0,0xbd,0xc0,0x46,0x00,0x00,0x42,0x09,0xf0,0xb5,0x1d,0x00,
+  0x06,0x23,0x17,0x00,0x1a,0x00,0x6a,0x43,0x89,0xb0,0x04,0x90,
+  0x07,0x91,0x05,0x92,0x3b,0x78,0x00,0x2b,0x01,0xd1,0x09,0xb0,
+  0xf0,0xbd,0x1a,0x00,0x30,0x3a,0x11,0x06,0x09,0x0e,0x09,0x29,
+  0x24,0xd8,0x07,0x23,0x53,0x43,0x20,0x4c,0xe4,0x18,0x07,0x9b,
+  0x02,0x93,0xe3,0x1d,0x06,0x93,0x04,0x9b,0x04,0x26,0x03,0x93,
+  0x23,0x78,0x01,0x22,0x33,0x41,0x13,0x42,0x07,0xd0,0x0e,0x9b,
+  0x02,0x99,0x00,0x93,0x03,0x98,0x2b,0x00,0x2a,0x00,0xff,0xf7,
+  0xa5,0xff,0x03,0x9b,0x5b,0x19,0x03,0x93,0x01,0x3e,0xed,0xd2,
+  0x02,0x9b,0x01,0x34,0x5b,0x19,0x02,0x93,0x06,0x9b,0xa3,0x42,
+  0xe3,0xd1,0x0c,0xe0,0x2b,0x2b,0x11,0xd0,0x2d,0x2b,0x11,0xd0,
+  0x2a,0x2b,0x11,0xd0,0x2f,0x2b,0x11,0xd0,0x3d,0x2b,0x11,0xd0,
+  0x0a,0x4c,0x43,0x2b,0xd1,0xd0,0x05,0x9a,0x04,0x9b,0x94,0x46,
+  0x63,0x44,0x01,0x37,0x04,0x93,0xbb,0xe7,0x06,0x4c,0xc8,0xe7,
+  0x06,0x4c,0xc6,0xe7,0x06,0x4c,0xc4,0xe7,0x06,0x4c,0xc2,0xe7,
+  0x06,0x4c,0xc0,0xe7,0x1d,0x02,0x00,0x00,0xfa,0x01,0x00,0x00,
+  0xf3,0x01,0x00,0x00,0x16,0x02,0x00,0x00,0x0f,0x02,0x00,0x00,
+  0x08,0x02,0x00,0x00,0x01,0x02,0x00,0x00,0x24,0x4b,0x25,0x4a,
+  0xf0,0xb5,0x85,0xb0,0x1a,0x60,0x24,0x4b,0x00,0x21,0x18,0x60,
+  0x23,0x4b,0x08,0x00,0x00,0x93,0xf0,0x23,0x1a,0x00,0xff,0xf7,
+  0x5d,0xff,0xff,0x23,0x08,0x21,0x1b,0x06,0x08,0x00,0xe0,0x22,
+  0x00,0x93,0x32,0x23,0xff,0xf7,0x54,0xff,0x1c,0x4b,0x1d,0x4a,
+  0x00,0x93,0x12,0x21,0x03,0x23,0x10,0x20,0xff,0xf7,0x7a,0xff,
+  0x00,0x24,0x03,0x25,0x25,0x40,0x39,0x23,0x6b,0x43,0x2a,0x26,
+  0x1d,0x00,0xa3,0x10,0x5e,0x43,0x16,0x4b,0x31,0x00,0x28,0x00,
+  0x42,0x31,0x08,0x30,0x34,0x22,0x00,0x93,0x25,0x23,0xff,0xf7,
+  0x39,0xff,0x12,0x4b,0x03,0xaa,0x1b,0x5d,0x00,0x27,0x13,0x70,
+  0x01,0x23,0x5b,0x42,0x31,0x00,0x28,0x00,0x57,0x70,0x4c,0x31,
+  0x00,0x93,0x1a,0x30,0x03,0x33,0x01,0x34,0xff,0xf7,0x56,0xff,
+  0x10,0x2c,0xda,0xd1,0x38,0x00,0x05,0xb0,0xf0,0xbd,0xc0,0x46,
+  0x00,0x01,0xa0,0x88,0x02,0x00,0xde,0xc0,0x04,0x01,0xa0,0x88,
+  0x20,0x20,0x20,0xff,0x00,0xff,0x00,0xff,0xdc,0x01,0x00,0x00,
+  0x50,0x50,0x50,0xff,0xe2,0x01,0x00,0x00,0x31,0x32,0x33,0x34,
+  0x35,0x00,0x37,0x38,0x39,0x2b,0x34,0x35,0x36,0x2d,0x31,0x32,
+  0x33,0x2a,0x43,0x30,0x3d,0x2f,0x00,0x00,0x04,0x04,0x1f,0x04,
+  0x04,0x00,0x0e,0x11,0x10,0x10,0x10,0x11,0x0e,0x00,0x00,0x1f,
+  0x00,0x1f,0x00,0x00,0x01,0x02,0x04,0x08,0x10,0x00,0x00,0x00,
+  0x11,0x0a,0x04,0x0a,0x11,0x00,0x00,0x00,0x00,0x1f,0x00,0x00,
+  0x00,0x0e,0x11,0x13,0x15,0x19,0x11,0x0e,0x04,0x0c,0x04,0x04,
+  0x04,0x04,0x0e,0x0e,0x11,0x01,0x02,0x04,0x08,0x1f,0x1e,0x01,
+  0x01,0x0e,0x01,0x01,0x1e,0x02,0x06,0x0a,0x12,0x1f,0x02,0x02,
+  0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e,0x06,0x08,0x10,0x1e,0x11,
+  0x11,0x0e,0x1f,0x01,0x02,0x04,0x08,0x08,0x08,0x0e,0x11,0x11,
+  0x0e,0x11,0x11,0x0e,0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c,0x00,
+};
+static const unsigned int EMBED_CALC_LEN = 636;
+
 static void hb_app_launch(void *self, const hb_app_launch_t *L)
 {
+    if (L && L->app_id != 0x7000u) s_calc_ui_active = 0;
 #if !HB_6G_HAVE_SCREEN
     {
         extern void *hb_silver_push_screen_id(void *push_cntlr, long screen_id, long layout_id);
@@ -1261,52 +1474,126 @@ static void hb_app_launch(void *self, const hb_app_launch_t *L)
         void *c = 0;
         int slot = L ? (int)(L - g_launch) : -1;
         hb_trace_log("LAUNCH  ", L ? L->app_id : 0, (uint32_t)slot);
-        if (L && L->code_addr && L->code_len >= sizeof(uint32_t) * 6) {
-            volatile uint32_t *bc = (volatile uint32_t *)(uintptr_t)0x08a00400u;
-            bc[0] = 0xB0010001u; bc[1] = L->app_id; bc[2] = L->code_addr; bc[3] = L->code_len;
-            void *arena = 0;
-            void *entry = 0;
-            /* 6G: hb_os_alloc(0x08178df4) crashes in this context; use fixed RAM hole. */
-            entry = hb_reloc_load((const void *)(uintptr_t)L->code_addr,
-                                  hb6_fixed_alloc, &arena);
-            bc[4] = 0xB0010002u; bc[5] = (uint32_t)(uintptr_t)entry; bc[6] = (uint32_t)(uintptr_t)arena;
-            hb_trace_log("APPRELOC", (uint32_t)(uintptr_t)entry, (uint32_t)(uintptr_t)arena);
-            if (entry) {
-                bc[7] = 0xB0010003u;
-                ((void (*)(void *))entry)(self);
-                bc[8] = 0xB0010004u;
-                hb_trace_log("APPRAN  ", L->app_id, 0);
-                /* fixed arena - do not free */
-                bc[9] = 0xB0010005u;
-                if (L->app_id == 0x7003u) {
-                    typedef void *(*str_ctor_t)(void *out, const char *s);
-                    typedef void (*str_dtor_t)(void *s);
-                    typedef void (*action_t)(void *self, void *str, int a2);
-                    char strbuf[16];
-                    void *str;
-                    str = ((str_ctor_t)(uintptr_t)0x0817fd6du)(strbuf, "GotoTesting");
-                    if (str) {
-                        uint32_t obj = *(uint32_t *)self;
-                        uint32_t fn = *(uint32_t *)(obj + 0x180u + 0x10u);
-                        ((action_t)(uintptr_t)(fn | 1u))(self, str, 0);
-                        ((str_dtor_t)(uintptr_t)0x081892c1u)(str);
+        if (L && L->app_id == 0x7000u) {
+            volatile uint32_t *bc = (volatile uint32_t *)(uintptr_t)0x88a00400u;
+            bc[0]=0xB0010001u; bc[1]=0x7000u; bc[2]=0; bc[3]=0;
+            s_calc_acc=0; s_calc_cur=0; s_calc_op=0; s_calc_entering=1; s_calc_touch_was_down=0;
+            hb_calc_draw();
+            volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
+            volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
+            int touch_down = 0;
+            int touch_start_x = 0, touch_start_y = 0;
+            int touch_last_x = 0, touch_last_y = 0;
+            uint32_t frame = 0;
+            while (1) {
+                /* blit */
+                for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
+
+                /* touch read - 6G touch list head at 0x089a5298 */
+                int tx=0, ty=0, tdown=0;
+                {
+                    volatile uint32_t *head = (volatile uint32_t *)(uintptr_t)0x089a5298u;
+                    uint32_t h5 = head[5];
+                    if (h5 != 0) {
+                        uint32_t end_node = head[4];
+                        if (end_node >= 0x08000000u && end_node < 0x10000000u) {
+                            uint32_t first = *(volatile uint32_t *)(uintptr_t)end_node;
+                            if (first >= 0x08000000u && first < 0x10000000u) {
+                                volatile int16_t *v16 = (volatile int16_t *)(uintptr_t)(first + 8);
+                                uint8_t st = *((volatile uint8_t *)(uintptr_t)(first + 8) + 4);
+                                tx = (int)v16[4];
+                                ty = (int)v16[5];
+                                tdown = (st != 1) ? 1 : 0;
+                                if (tx < 0) tx = 0; if (tx > 239) tx = 239;
+                                if (ty < 0) ty = 0; if (ty > 239) ty = 239;
+                            }
+                        }
                     }
-                    return;
                 }
-                if (L->app_id == 0x7000u) {
-                    /* Calc demo: no 6G render path yet. Give visible feedback by
-                     * pushing a different stock screen per operation. */
-                    volatile uint32_t *s = (volatile uint32_t *)(uintptr_t)0x08a00300u;
-                    uint32_t op = (s[0] - 1u) & 3u; /* last op just executed */
-                    static const long k_calc[4][2] = {
-                        {0x0dad0964L, 0x0dad077fL}, /* + -> Wallpaper Grid */
-                        {0x0dad096aL, 0x0dad0786L}, /* - -> WatchSettings */
-                        {0x0dad0964L, 0x0dad077fL}, /* * -> Wallpaper Grid */
-                        {0x0dad096aL, 0x0dad0786L}, /* / -> WatchSettings */
-                    };
-                    hb_trace_log("CALCOP  ", op, s[3]);
-                    hb_silver_push_screen_id(self, k_calc[op][0], k_calc[op][1]);
-                    return;
+
+                if (tdown && !touch_down) {
+                    touch_down = 1;
+                    touch_start_x = tx; touch_start_y = ty;
+                    touch_last_x = tx; touch_last_y = ty;
+                } else if (tdown && touch_down) {
+                    touch_last_x = tx; touch_last_y = ty;
+                } else if (!tdown && touch_down) {
+                    touch_down = 0;
+                    int dx = touch_last_x - touch_start_x;
+                    int dy = touch_last_y - touch_start_y;
+                    /* back swipe: start near left edge, swipe right */
+                    if (touch_start_x < 40 && dx > 60 && (dy < 60 && dy > -60)) {
+                        bc[4]=0xB001BACEu;
+                        return;
+                    }
+                    /* tap on calc button */
+                    if (dx < 20 && dx > -20 && dy < 20 && dy > -20) {
+                        int x = touch_last_x, y = touch_last_y;
+                        if (y >= 66 && y < 66+4*42 && x >= 8) {
+                            int col = (x - 8) / 57;
+                            int row = (y - 66) / 42;
+                            if (col>=0 && col<4 && row>=0 && row<4) {
+                                const char *keys="789+456-123*C0=/";
+                                char k = keys[row*4+col];
+                                /* inline calc press + redraw */
+                                if(k>='0'&&k<='9'){
+                                    int d=k-'0';
+                                    if(s_calc_entering){ s_calc_cur = s_calc_cur*10 + d; }
+                                    else { s_calc_cur = d; s_calc_entering = 1; }
+                                } else if(k=='C'){
+                                    s_calc_acc=0; s_calc_cur=0; s_calc_op=0; s_calc_entering=1;
+                                } else if(k=='='){
+                                    if(s_calc_op){ hb_calc_apply_op(); s_calc_op=0; s_calc_entering=0; }
+                                } else {
+                                    uint8_t op = (k=='+')?1:(k=='-')?2:(k=='*')?3:(k=='/')?4:0;
+                                    if(op){
+                                        if(s_calc_op && s_calc_entering){ hb_calc_apply_op(); }
+                                        else if(s_calc_entering || s_calc_op==0){ s_calc_acc=s_calc_cur; }
+                                        s_calc_op=op; s_calc_entering=0; s_calc_cur=0;
+                                    }
+                                }
+                                hb_calc_draw();
+                                bc[5] = 0xB001CA1Cu; bc[6] = (uint32_t)(unsigned char)k;
+                            }
+                        }
+                    }
+                }
+
+                frame++;
+                if ((frame & 0x3Fu) == 0) { bc[7] = 0xB001FEEEu; bc[8] = frame; }
+                for (volatile int d = 0; d < 20000; d++) {}
+            }
+        }
+        {
+            const void *code = (L && L->code_addr) ? (const void *)(uintptr_t)L->code_addr : 0;
+            uint32_t code_len = L ? L->code_len : 0;
+            if (code && code_len >= sizeof(uint32_t) * 6) {
+                volatile uint32_t *bc = (volatile uint32_t *)(uintptr_t)0x88a00400u;
+                bc[0] = 0xB0010001u; bc[1] = L->app_id; bc[2] = (uint32_t)(uintptr_t)code; bc[3] = code_len;
+                void *arena = 0;
+                void *entry = hb_reloc_load(code, hb6_fixed_alloc, &arena);
+                bc[4] = 0xB0010002u; bc[5] = (uint32_t)(uintptr_t)entry; bc[6] = (uint32_t)(uintptr_t)arena;
+                hb_trace_log("APPRELOC", (uint32_t)(uintptr_t)entry, (uint32_t)(uintptr_t)arena);
+                if (entry) {
+                    bc[7] = 0xB0010003u;
+                    ((void (*)(void *))entry)(self);
+                    bc[8] = 0xB0010004u;
+                    hb_trace_log("APPRAN  ", L->app_id, 0);
+                    bc[9] = 0xB0010005u;
+                    if (L->app_id == 0x7003u) {
+                        typedef void *(*str_ctor_t)(void *out, const char *s);
+                        typedef void (*str_dtor_t)(void *s);
+                        typedef void (*action_t)(void *self, void *str, int a2);
+                        char strbuf[16];
+                        void *str = ((str_ctor_t)(uintptr_t)0x0817fd6du)(strbuf, "GotoTesting");
+                        if (str) {
+                            uint32_t obj = *(uint32_t *)self;
+                            uint32_t fn = *(uint32_t *)(obj + 0x180u + 0x10u);
+                            ((action_t)(uintptr_t)(fn | 1u))(self, str, 0);
+                            ((str_dtor_t)(uintptr_t)0x081892c1u)(str);
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -1622,6 +1909,7 @@ static void hb_register_apps_once(void)
 __attribute__((section(".text.hook"), used, noinline))
 static int rawmsg_hook(void *self, void *msg)
 {
+    /* calc blit disabled - scanout writes from rawmsg hook were unstable on 6G */
 #if !HB_SILVER_HAVE_MSG_TRANSLATE
     /* 6G: the translator is not derived yet, so nothing can be claimed. The
      * stock handler IS this slot's original owner and carries taps, scroll and
@@ -1794,8 +2082,24 @@ static void hb_bss_init_once(void)
         *p = 0;
 }
 
+/* Forward decl for the full entry (called by boot stub with args). */
+__attribute__((used, noinline))
+void payload_entry_full(void *image_base, uint32_t image_span, uint32_t resident_version);
+
+/* SCSI tethered deploy entry: called with no args via SCSI op 3.
+ * Sets up the correct image_base/image_span for the staged resident.
+ * This IS the payload_entry symbol (linker ENTRY point). */
 __attribute__((section(".text.entry"), used, noinline))
-void payload_entry(void *image_base, uint32_t image_span, uint32_t resident_version)
+void payload_entry(void)
+{
+    /* Tethered deploy stages resident at 0x093c1000 (cached) / 0x893c1000 (uncached).
+     * text=6560, bss=10984, total span ≈ 17544 (0x4488). Use 0x5000 for safety. */
+    payload_entry_full((void *)0x093c1000u, 0x5000u, 0x20261127u);
+}
+
+/* Real implementation (called by boot stub with args). NOT in .text.entry. */
+__attribute__((used, noinline))
+void payload_entry_full(void *image_base, uint32_t image_span, uint32_t resident_version)
 {
     const void *prev;
     uint32_t seq;
