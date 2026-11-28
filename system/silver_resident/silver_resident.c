@@ -1481,10 +1481,8 @@ static void hb_app_launch(void *self, const hb_app_launch_t *L)
             hb_calc_draw();
             volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
             volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
-            for (int frame = 0; frame < 360; frame++) {
-                for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
-                for (volatile int d = 0; d < 80000; d++) {}
-            }
+            for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
+            s_calc_ui_active = 1;
             bc[4]=0xB0010005u;
             return;
         }
@@ -1849,6 +1847,62 @@ static int rawmsg_hook(void *self, void *msg)
     }
     return ((msg_fn_t)HB_SILVER_HOME_RAWMSG_ORIG)(self, msg);
 #else
+    if (s_calc_ui_active) {
+        static int tsx=0, tsy=0, tlx=0, tly=0, tdown=0;
+        static uint32_t msg_div=0;
+        volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
+        volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
+        int dirty=0;
+        /* touch read */
+        int tx=0,ty=0,down=0;
+        {
+            volatile uint32_t *head = (volatile uint32_t *)(uintptr_t)0x089a5298u;
+            if (head[5] != 0) {
+                uint32_t end_node = head[4];
+                if (end_node >= 0x08000000u && end_node < 0x10000000u) {
+                    uint32_t first = *(volatile uint32_t *)(uintptr_t)end_node;
+                    if (first >= 0x08000000u && first < 0x10000000u) {
+                        volatile int32_t *val = (volatile int32_t *)(uintptr_t)(first + 8);
+                        uint8_t st = *((volatile uint8_t *)(uintptr_t)(first + 8) + 4);
+                        tx = (int)(int16_t)val[2]; ty = (int)(int16_t)val[3];
+                        down = (st != 1) ? 1 : 0;
+                        if (tx<0) tx=0; if (tx>239) tx=239;
+                        if (ty<0) ty=0; if (ty>239) ty=239;
+                    }
+                }
+            }
+        }
+        if (down && !tdown) { tdown=1; tsx=tx; tsy=ty; tlx=tx; tly=ty; }
+        else if (down && tdown) { tlx=tx; tly=ty; }
+        else if (!down && tdown) {
+            tdown=0;
+            int dx=tlx-tsx, dy=tly-tsy;
+            if (tsx < 40 && dx > 60 && dy < 60 && dy > -60) {
+                s_calc_ui_active = 0;
+                hb_trace_log("CALCEXIT", 0, 0);
+            } else if (dx < 20 && dx > -20 && dy < 20 && dy > -20) {
+                int x=tlx, y=tly;
+                if (y >= 66 && y < 66+4*42 && x >= 8) {
+                    int col=(x-8)/57, row=(y-66)/42;
+                    if (col>=0&&col<4&&row>=0&&row<4) {
+                        const char *keys="789+456-123*C0=/";
+                        char k = keys[row*4+col];
+                        if(k>='0'&&k<='9'){ int d=k-'0'; if(s_calc_entering){s_calc_cur=s_calc_cur*10+d;} else {s_calc_cur=d; s_calc_entering=1;} }
+                        else if(k=='C'){ s_calc_acc=0; s_calc_cur=0; s_calc_op=0; s_calc_entering=1; }
+                        else if(k=='='){ if(s_calc_op){ hb_calc_apply_op(); s_calc_op=0; s_calc_entering=0; } }
+                        else { uint8_t op=(k=='+')?1:(k=='-')?2:(k=='*')?3:(k=='/')?4:0;
+                               if(op){ if(s_calc_op&&s_calc_entering){hb_calc_apply_op();} else if(s_calc_entering||s_calc_op==0){s_calc_acc=s_calc_cur;} s_calc_op=op; s_calc_entering=0; s_calc_cur=0; } }
+                        hb_calc_draw();
+                        dirty=1;
+                    }
+                }
+            }
+        }
+        if (dirty || ((++msg_div)&3u)==0u) {
+            for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
+        }
+        if (s_calc_ui_active) return 1;
+    }
     char ev[64];
     int refresh_home = 0;
     if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == 30u) {
@@ -1880,6 +1934,15 @@ static int rawmsg_hook(void *self, void *msg)
 __attribute__((section(".text.hook"), used, noinline))
 static int action_hook(void *self, const char *name, void *msg)
 {
+    if (s_calc_ui_active) {
+        static uint32_t act_div=0;
+        if (((++act_div)&7u)==0u) {
+            volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
+            volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
+            for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
+        }
+        return 1;
+    }
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
      * the verified 39A10023 stock prologue, then point the firmware entry at our
      * hook. Always from the stock bytes, so a firmware entry a previous boot
