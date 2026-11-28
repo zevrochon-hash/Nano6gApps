@@ -1481,88 +1481,12 @@ static void hb_app_launch(void *self, const hb_app_launch_t *L)
             hb_calc_draw();
             volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
             volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
-            int touch_down = 0;
-            int touch_start_x = 0, touch_start_y = 0;
-            int touch_last_x = 0, touch_last_y = 0;
-            uint32_t frame = 0;
-            while (1) {
-                /* blit */
+            for (int frame = 0; frame < 360; frame++) {
                 for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
-
-                /* touch read - 6G touch list head at 0x089a5298 */
-                int tx=0, ty=0, tdown=0;
-                {
-                    volatile uint32_t *head = (volatile uint32_t *)(uintptr_t)0x089a5298u;
-                    uint32_t h5 = head[5];
-                    if (h5 != 0) {
-                        uint32_t end_node = head[4];
-                        if (end_node >= 0x08000000u && end_node < 0x10000000u) {
-                            uint32_t first = *(volatile uint32_t *)(uintptr_t)end_node;
-                            if (first >= 0x08000000u && first < 0x10000000u) {
-                                volatile int16_t *v16 = (volatile int16_t *)(uintptr_t)(first + 8);
-                                uint8_t st = *((volatile uint8_t *)(uintptr_t)(first + 8) + 4);
-                                tx = (int)v16[4];
-                                ty = (int)v16[5];
-                                tdown = (st != 1) ? 1 : 0;
-                                if (tx < 0) tx = 0; if (tx > 239) tx = 239;
-                                if (ty < 0) ty = 0; if (ty > 239) ty = 239;
-                            }
-                        }
-                    }
-                }
-
-                if (tdown && !touch_down) {
-                    touch_down = 1;
-                    touch_start_x = tx; touch_start_y = ty;
-                    touch_last_x = tx; touch_last_y = ty;
-                } else if (tdown && touch_down) {
-                    touch_last_x = tx; touch_last_y = ty;
-                } else if (!tdown && touch_down) {
-                    touch_down = 0;
-                    int dx = touch_last_x - touch_start_x;
-                    int dy = touch_last_y - touch_start_y;
-                    /* back swipe: start near left edge, swipe right */
-                    if (touch_start_x < 40 && dx > 60 && (dy < 60 && dy > -60)) {
-                        bc[4]=0xB001BACEu;
-                        return;
-                    }
-                    /* tap on calc button */
-                    if (dx < 20 && dx > -20 && dy < 20 && dy > -20) {
-                        int x = touch_last_x, y = touch_last_y;
-                        if (y >= 66 && y < 66+4*42 && x >= 8) {
-                            int col = (x - 8) / 57;
-                            int row = (y - 66) / 42;
-                            if (col>=0 && col<4 && row>=0 && row<4) {
-                                const char *keys="789+456-123*C0=/";
-                                char k = keys[row*4+col];
-                                /* inline calc press + redraw */
-                                if(k>='0'&&k<='9'){
-                                    int d=k-'0';
-                                    if(s_calc_entering){ s_calc_cur = s_calc_cur*10 + d; }
-                                    else { s_calc_cur = d; s_calc_entering = 1; }
-                                } else if(k=='C'){
-                                    s_calc_acc=0; s_calc_cur=0; s_calc_op=0; s_calc_entering=1;
-                                } else if(k=='='){
-                                    if(s_calc_op){ hb_calc_apply_op(); s_calc_op=0; s_calc_entering=0; }
-                                } else {
-                                    uint8_t op = (k=='+')?1:(k=='-')?2:(k=='*')?3:(k=='/')?4:0;
-                                    if(op){
-                                        if(s_calc_op && s_calc_entering){ hb_calc_apply_op(); }
-                                        else if(s_calc_entering || s_calc_op==0){ s_calc_acc=s_calc_cur; }
-                                        s_calc_op=op; s_calc_entering=0; s_calc_cur=0;
-                                    }
-                                }
-                                hb_calc_draw();
-                                bc[5] = 0xB001CA1Cu; bc[6] = (uint32_t)(unsigned char)k;
-                            }
-                        }
-                    }
-                }
-
-                frame++;
-                if ((frame & 0x3Fu) == 0) { bc[7] = 0xB001FEEEu; bc[8] = frame; }
-                for (volatile int d = 0; d < 20000; d++) {}
+                for (volatile int d = 0; d < 80000; d++) {}
             }
+            bc[4]=0xB0010005u;
+            return;
         }
         {
             const void *code = (L && L->code_addr) ? (const void *)(uintptr_t)L->code_addr : 0;
@@ -1927,8 +1851,6 @@ static int rawmsg_hook(void *self, void *msg)
 #else
     char ev[64];
     int refresh_home = 0;
-    /* Snapshot before forwarding: stock handlers can release message payloads.
-     * USB return rebuilds Home via model notifications, not a Main action. */
     if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == 30u) {
         const uint32_t *payload = *(const uint32_t **)((char *)msg + 8u);
         refresh_home = payload && payload[1] == HB_SILVER_HOME_REFRESH_NOTICE;
@@ -1936,26 +1858,19 @@ static int rawmsg_hook(void *self, void *msg)
     int r = hb_silver_rawmsg(self, msg, "sbitem.hb.", ".clicked", ev, sizeof ev);
     if (r == HB_SILVER_RAWMSG_CLAIMED) {
         if (!hb_refresh_apps(0)) return 1;
-        /* ev = "sbitem.<sbid>.clicked"; sbid ("hb.<folder>") begins after "sbitem."
-         * (7 chars) and runs to ".clicked". Match it against the registry by sbid
-         * STRING (never a numeric index) — an app keeps its identity + home-screen
-         * position as others are added/removed. The '.' guard after the sbid
-         * prevents a prefix collision (hb.pong vs hb.pong2). */
         const char *sb = ev + 7;
         int k;
         for (k = 0; k < g_launch_count; k++) {
             const char *a = g_launch[k].sbid, *p = sb;
             while (*a && *a == *p) { a++; p++; }
-            if (*a == 0 && *p == '.') {       /* full sbid matched, then ".clicked" */
+            if (*a == 0 && *p == '.') {
                 hb_trace_log("HBTAP   ", (uint32_t)k, g_launch[k].app_id);
                 hb_app_launch(self, &g_launch[k]);
                 break;
             }
         }
-        return 1;                            /* our app handled the tap */
+        return 1;
     }
-    /* Queue after stock notification handling; cached native views may still
-     * be completing the USB transition when this inner handler returns. */
     if (refresh_home) hb_schedule_app_refresh(self);
     return r;
 #endif
