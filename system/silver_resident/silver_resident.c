@@ -60,7 +60,7 @@
 #define HB_6G_HAVE_GFX       0   /* hb_silver_gfx.c + A_TGFX_*: view blit path */
 #define HB_6G_HAVE_SCREENSHOT 0  /* A_HOME_TRIPLE/A_SCREENSHOT_KEY/A_GET_CUR_SBVIEW/A_ACCESS_* */
 #define HB_6G_HAVE_TIMER     0   /* A_TIMER_*: surface refresh + wake-lock + record */
-#define HB_6G_HAVE_SCREEN    0   /* hb_silver_push_screen_id: factory + nav-push */
+#define HB_6G_HAVE_SCREEN    1   /* hb_silver_push_screen_id: factory + nav-push */
 #define HB_6G_HAVE_FS        0   /* sdk/hb_fs.c: OS file I/O */
 
 /* With HB_6G_HAVE_FS == 0 every hb_fs_* call would jump to a 7G address, so all
@@ -331,6 +331,8 @@ typedef void  (*void_self_t)(void *self);
 static void hb_rec_timer_arm(void);   /* defined below (with the capture timer)     */
 #endif
 
+static int frame_hook(void *self, void *msg);  /* forward: frame pump for calc blit */
+
 #if HB_6G_HAVE_SCREENSHOT
 __attribute__((section(".text.hook"), used, noinline))
 static void hb_home_triple_hook(void *self)
@@ -572,6 +574,7 @@ typedef void (*timer1_t)(void *t);
 typedef void (*timer_ctor_t)(void *t, void *a1, void *a2, void *a3);
 typedef void (*timer_set_t)(void *t, long long ms);
 typedef int  (*msg_fn_t)(void *self, void *msg);
+typedef int  (*frame_fn_t)(void *self, void *msg);
 
 /* The view's real message handler, captured from its vtable +0x40 before we patch the
  * slot (this view's class may override the message handler). */
@@ -1370,76 +1373,37 @@ static void hb_calc_press(char k){
 }
 
 static int hb_calc_touch_read(int *x, int *y, int *down){
-    /* Touch layer: read 6G touch list head at 0x089a5298. */
+    /* Read touch list head at 0x089a5298 (6G). */
     volatile uint32_t *head = (volatile uint32_t *)(uintptr_t)0x089a5298u;
     if(head[5] == 0){ *down=0; return 0; }
     uint32_t end_node = head[4];
     if(end_node < 0x08000000u || end_node >= 0x10000000u){ *down=0; return 0; }
     uint32_t first = *(volatile uint32_t *)(uintptr_t)end_node;
     if(first < 0x08000000u || first >= 0x10000000u){ *down=0; return 0; }
-    volatile int16_t *v16 = (volatile int16_t *)(uintptr_t)(first + 8);
+    volatile int32_t *v = (volatile int32_t *)(uintptr_t)(first + 8);
     uint8_t st = *((volatile uint8_t *)(uintptr_t)(first + 8) + 4);
-    *x = (int)v16[4];
-    *y = (int)v16[5];
-    if (*x < 0) *x = 0; if (*x > 239) *x = 239;
-    if (*y < 0) *y = 0; if (*y > 239) *y = 239;
+    *x = (int)(int16_t)v[2];
+    *y = (int)(int16_t)v[3];
     *down = (st != 1) ? 1 : 0;
     return 1;
 }
 
-/* Touch layer: polls touch, detects tap/back-swipe, updates UI layer (buffer). */
 static void hb_calc_handle_touch(void){
-    static int tsx=0, tsy=0, tlx=0, tly=0, tdown=0;
-    volatile uint32_t *bc = (volatile uint32_t *)(uintptr_t)0x88a00400u;
     if(!s_calc_ui_active) return;
     int x=0,y=0,down=0;
-    if(!hb_calc_touch_read(&x,&y,&down)) {
-        if(tdown){ tdown=0; }
-        bc[10]=0xBADC0DE0u; bc[11]=(uint32_t)down;
-        return;
-    }
-    bc[10]=0xBADC0DE1u; bc[11]=(uint32_t)x; bc[12]=(uint32_t)y; bc[13]=(uint32_t)down; bc[14]=(uint32_t)tdown;
-    if(down && !tdown){ tdown=1; tsx=x; tsy=y; tlx=x; tly=y; return; }
-    if(down && tdown){ tlx=x; tly=y; return; }
-    if(!down && tdown){
-        tdown=0;
-        int dx=tlx-tsx, dy=tly-tsy;
-        bc[15]=0xBADC0DE2u; bc[16]=(uint32_t)(tsx&0xFFFF); bc[17]=(uint32_t)(tlx&0xFFFF); bc[18]=(uint32_t)dx;
-        /* Back swipe: start near left edge, swipe right -> exit to Home */
-        if(tsx < 40 && dx > 60 && dy < 60 && dy > -60){
-            s_calc_ui_active = 0;
-            hb_trace_log("CALCEXIT", 0, 0);
-            bc[19]=0xBADC0DE5u;
-            return;
-        }
-        /* Tap: small movement -> press button, UI layer redraws */
-        if(dx < 20 && dx > -20 && dy < 20 && dy > -20){
-            int txp=tlx, typ=tly;
-            if(typ >= 66 && typ < 66+4*42 && txp >= 8){
-                int col = (txp - 8) / 57;
-                int row = (typ - 66) / 42;
-                if(col>=0&&col<4&&row>=0&&row<4){
-                    const char *keys="789+456-123*C0=/";
-                    char k = keys[row*4+col];
-                    bc[19]=0xBADC0DE3u; bc[20]=(uint32_t)(unsigned char)k;
-                    hb_calc_press(k);
-                }
-            }
-        }
-    }
-}
-
-/* Present layer: copy stationary UI buffer to scanout. */
-static void hb_calc_present(void){
-    volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
-    volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
-    for(uint32_t i=0; i<240u*240u; i++) dst[i] = src[i];
-}
-
-/* One frame: present UI, poll touch layer. */
-static void hb_calc_frame(void){
-    hb_calc_present();
-    hb_calc_handle_touch();
+    if(!hb_calc_touch_read(&x,&y,&down)) { s_calc_touch_was_down=0; return; }
+    if(down){ s_calc_touch_was_down=1; return; }
+    if(!s_calc_touch_was_down) return;
+    s_calc_touch_was_down=0;
+    /* Map tap to button */
+    if(y < 66 || y >= 66+4*42) return;
+    if(x < 8) return;
+    int col = (x - 8) / 57;
+    int row = (y - 66) / 42;
+    if(col<0||col>3||row<0||row>3) return;
+    const char *keys="789+456-123*C0=/";
+    char k = keys[row*4+col];
+    hb_calc_press(k);
 }
 
 static const unsigned char EMBED_CALC[] = {
@@ -1515,15 +1479,18 @@ static void hb_app_launch(void *self, const hb_app_launch_t *L)
         hb_trace_log("LAUNCH  ", L ? L->app_id : 0, (uint32_t)slot);
         if (L && L->app_id == 0x7000u) {
             volatile uint32_t *bc = (volatile uint32_t *)(uintptr_t)0x88a00400u;
-            bc[0]=0xB0010001u; bc[1]=0x7000u;
-            /* UI layer: stationary calc rendered into RAM buffer */
+            bc[0]=0xB0010001u; bc[1]=0x7000u; bc[2]=0; bc[3]=0;
             s_calc_acc=0; s_calc_cur=0; s_calc_op=0; s_calc_entering=1; s_calc_touch_was_down=0;
             hb_calc_draw();
             volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
             volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
-            for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
-            s_calc_ui_active = 1;
-            bc[2]=0xB0010005u;
+            bc[0] = 0xC0DEBEEF; bc[1] = 0x11;  /* initial blit done */
+            /* Stable blocking blit loop: ~3 seconds visible, then returns to Home */
+            for (int frame = 0; frame < 360; frame++) {
+                for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
+                for (volatile int d = 0; d < 80000; d++) {}
+            }
+            bc[4]=0xB0010005u;
             return;
         }
         {
@@ -1887,13 +1854,6 @@ static int rawmsg_hook(void *self, void *msg)
     }
     return ((msg_fn_t)HB_SILVER_HOME_RAWMSG_ORIG)(self, msg);
 #else
-    if (s_calc_ui_active) {
-        /* Multi-layer: UI buffer is stationary (0x09420000), touch layer polls input
-         * and updates UI on change, present layer blits UI to scanout each frame. */
-        hb_calc_frame();
-        if (s_calc_ui_active) return 1;
-        /* back swipe exited - let stock handle so Home redraws */
-    }
     char ev[64];
     int refresh_home = 0;
     if (msg && *(uint32_t *)((char *)msg + MSG_FTYPE_OFF) == 30u) {
@@ -1921,14 +1881,24 @@ static int rawmsg_hook(void *self, void *msg)
 #endif
 }
 
+/* FRAME slot (vtable+0x190): runs every frame in UI-task context.
+ * Used for periodic calc scanout blit without blocking the UI. */
+__attribute__((section(".text.hook"), used, noinline))
+static int frame_hook(void *self, void *msg)
+{
+    volatile uint32_t *bc = (volatile uint32_t *)(uintptr_t)0x88a00400u;
+    bc[0] = 0xC0DEBEEF; bc[1] = 0x33;  /* frame_hook entered */
+    if (s_calc_ui_active) {
+        hb_calc_ui_blit();
+        bc[0] = 0xC0DEBEEF; bc[1] = 0x22;  /* frame_hook fired */
+    }
+    return ((frame_fn_t)HB_SILVER_HOME_FRAME_ORIG)(self, msg);
+}
+
 /* ACTION slot: setup runs here, in the proven-stable dispatch context. */
 __attribute__((section(".text.hook"), used, noinline))
 static int action_hook(void *self, const char *name, void *msg)
 {
-    if (s_calc_ui_active) {
-        hb_calc_frame();
-        if (s_calc_ui_active) return 1;
-    }
     /* (2) Once per boot: build every forwarding trampoline (in our .bss) from
      * the verified 39A10023 stock prologue, then point the firmware entry at our
      * hook. Always from the stock bytes, so a firmware entry a previous boot
@@ -2009,6 +1979,7 @@ static int action_hook(void *self, const char *name, void *msg)
         while (*want && *want == *p) { want++; p++; }
         if (!*want && !*p) return 1;
     }
+    if (s_calc_ui_active) hb_calc_ui_blit();  /* periodic refresh while calc is active */
     return ((dispatch_t)HB_SILVER_HOME_DISPATCH_ORIG)(self, name, msg);
 }
 
@@ -2127,6 +2098,8 @@ void payload_entry_full(void *image_base, uint32_t image_span, uint32_t resident
                                         HB_SILVER_HOME_RAWMSG_SLOT, (void *)&rawmsg_hook);
     uint32_t p2 = hb_silver_uitask_hook(HB_SILVER_HOME_VTABLE,
                                         HB_SILVER_HOME_DISPATCH_SLOT, (void *)&action_hook);
+    uint32_t p4 = hb_silver_uitask_hook(HB_SILVER_HOME_VTABLE,
+                                        HB_SILVER_HOME_FRAME_SLOT, (void *)&frame_hook);
     /* Hook the template view's layer-creation hook slot (forwards to the
      * hardcoded original). */
 #if HB_6G_HAVE_TEMPLATE_HOOK
@@ -2136,6 +2109,7 @@ void payload_entry_full(void *image_base, uint32_t image_span, uint32_t resident
     uint32_t p3 = 0;
 #endif
     hb_trace_log("ARMED   ", p1, p2);
+    hb_trace_log("FRAME   ", p4, 0);
     hb_trace_log("ARMEDCML", p3, 0);
 
 #if HB_REC_INTERCEPT
