@@ -1540,6 +1540,22 @@ static void hb_app_launch(void *self, const hb_app_launch_t *L)
     if (slot < 0 || slot >= g_launch_count)
         return;
     if (s_refreshing) return;
+    /* Calc app (0x7000) uses embedded draw path even with HB_6G_HAVE_SCREEN=1 */
+    if (L->app_id == 0x7000u) {
+        volatile uint32_t *bc = (volatile uint32_t *)(uintptr_t)0x88a00400u;
+        bc[0]=0xB0010001u; bc[1]=0x7000u; bc[2]=0; bc[3]=0;
+        s_calc_acc=0; s_calc_cur=0; s_calc_op=0; s_calc_entering=1; s_calc_touch_was_down=0;
+        hb_calc_draw();
+        volatile uint32_t *src=(volatile uint32_t *)(uintptr_t)0x09420000u;
+        volatile uint32_t *dst=(volatile uint32_t *)(uintptr_t)0x0bf85280u;
+        bc[0] = 0xC0DEBEEF; bc[1] = 0x11;  /* initial blit done */
+        for (int frame = 0; frame < 360; frame++) {
+            for (uint32_t i = 0; i < 240u*240u; i++) dst[i] = src[i];
+            for (volatile int d = 0; d < 80000; d++) {}
+        }
+        bc[4]=0xB0010005u;
+        return;
+    }
     hb_trace_log("LAUNCH  ", L->app_id, L->app_kind);
     if (s_shared.prepare_unload && !s_shared.prepare_unload()) {
         hb_trace_log("APPBUSY ", L->app_id, 0);
