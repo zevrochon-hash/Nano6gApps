@@ -42,6 +42,10 @@
 #define HB_SILVER_HOME_RAWMSG_SLOT   0x184u         /* raw-input handler slot    */
 #define HB_SILVER_HOME_RAWMSG_ORIG   0x08171ac1u    /* stock handler (thumb); 7G had 0x081c4505 at 0x188 */
 
+/* Frame/timer pump slot (6G). Fires regularly on UI task - good for present layer. */
+#define HB_SILVER_HOME_FRAME_SLOT    0x190u
+#define HB_SILVER_HOME_FRAME_ORIG    0x0817e261u
+
 /* Raw-message translator availability.
  *
  * 6G twins (derived from the stock rawmsg handler 0x08171ac1, which calls them
