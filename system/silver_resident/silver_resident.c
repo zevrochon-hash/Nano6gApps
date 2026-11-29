@@ -98,7 +98,7 @@
  *     in the 6G (it ignores r1-r3), not the 4-argument layer-creation hook.
  * Screen injection is gated off anyway (HB_6G_HAVE_SCREEN/GFX), so install
  * nothing until the real 6G layer fn is derived. */
-#define HB_6G_HAVE_TEMPLATE_HOOK 0
+#define HB_6G_HAVE_TEMPLATE_HOOK 1
 
 /* The direct-cave boot candidate leaves a read-only C6 reporter at this
  * firmware-owned address.  Guard every write with its magic so this resident
@@ -1052,19 +1052,9 @@ static void templ_hook(void *self, void *holder, int tt, int b)
         void *canvas = hb_silver_template_canvas(self);
         hb_trace_log("TMPLCML ", (uint32_t)(uintptr_t)self, (uint32_t)(uintptr_t)canvas);
         if (canvas) {
-            /* Suppress the OS edge-swipe-to-go-back for THIS surface launch. Done
-             * here (per launch, when armed) — NOT only at view install — because the
-             * custom-screen canvas is a cached view reused via parent-show, so install
-             * runs only once; without re-asserting here a relaunch would inherit the
-             * enabled state teardown last restored, letting a edge-swipe-back start and tear
-             * us down mid-gesture (the freeze). Set once per launch here; teardown
-             * (exit-begin handler) restores it on quit. NEVER in the per-frame draw hooks —
-             * that's a hot path (panics). */
             hb_nav_backswipe_set(0);
             int gl = (s_cur_app_kind == HB_APP_KIND_GL_SURFACE);
             void **slot, *other;
-            /* a different canvas object -> our cached children belong to a dead
-               canvas; forget them so we build fresh on this one. */
             if (canvas != s_inject_canvas) {
                 s_inject_lvgl_child = 0;
                 s_inject_gl_child = 0;
@@ -1072,19 +1062,14 @@ static void templ_hook(void *self, void *holder, int tt, int b)
             }
             slot  = gl ? &s_inject_gl_child   : &s_inject_lvgl_child;
             other = gl ?  s_inject_lvgl_child :  s_inject_gl_child;
-            if (other)   /* hide the other-kind child (visibility handler(false) stops its work) */
+            if (other)
                 ((show1_t)(A_VIEW_PARENTSHOW | 1u))(other, 0);
             if (*slot) {
-                /* reuse the matching child: re-show + bring to top + repaint */
                 ((show1_t)(A_VIEW_PARENTSHOW | 1u))(*slot, 1);
                 ((show1_t)(A_ZORDER_RAISE | 1u))((char *)*slot + VIEW_ZORDER_OFF, 1);
                 ((gfx0_t)(A_VIEW_INVAL | 1u))(*slot);
                 hb_trace_log("TMPLREU ", (uint32_t)(uintptr_t)*slot, (uint32_t)gl);
             } else if (gl) {
-                /* a real GL view filling the whole 240x432 canvas — hardware GL
-                 * composited fullscreen by the OS via the view's own pixmap (no
-                 * window-surface rotation/clipping; the OS sizes the pixmap to the
-                 * view bounds and composites it at the right place/orientation). */
                 void *v = hb_silver_make_gl_view(canvas, self, 0, 0, FB_W, FB_H);
                 if (v) {
                     ((addchild_t)(A_ADDCHILD | 1u))(canvas, v);
@@ -1097,7 +1082,7 @@ static void templ_hook(void *self, void *holder, int tt, int b)
                 void *v = hb_silver_make_color_view(canvas, self, 0, 0, FB_W, FB_H,
                                                     0xff2030e0u);
                 if (v) {
-                    *(uint32_t *)((char *)v + 0x1b0u) |= 1u;  /* flags field |= hit-test flag */
+                    *(uint32_t *)((char *)v + 0x1b0u) |= 1u;
                     ((addchild_t)(A_ADDCHILD | 1u))(canvas, v);
                     hb_install_custom_draw(v);
                     hb_silver_realize_view(v, canvas);
@@ -1106,9 +1091,6 @@ static void templ_hook(void *self, void *holder, int tt, int b)
                 hb_trace_log("TMPLINJ ", (uint32_t)(uintptr_t)v, 0);
             }
         }
-    }
-#else
-        (void)self; (void)holder; (void)tt; (void)b;
 #endif
     }
     ((cml_t)(TEMPLATE_LAYERS_ORIG | 1u))(self, holder, tt, b);   /* forward */
